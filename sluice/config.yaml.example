@@ -1,0 +1,87 @@
+version: 1
+
+include:
+  - preset:filesystem
+
+proxy:
+  host: "127.0.0.1"
+  port: 4444
+
+upstreams:
+  - name: filesystem
+    transport: stdio
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+
+  # - name: github
+  #   transport: streamable_http
+  #   url: "https://api.github.com/mcp"
+  #   headers:
+  #     Authorization: "${GITHUB_TOKEN}"
+
+routing:
+  default: filesystem
+
+detectors:
+  secrets:
+    enabled: true
+  pii:
+    enabled: true
+  tool_poisoning:
+    enabled: true
+  prompt_injection:
+    enabled: true
+  supply_chain:
+    enabled: true
+    use_osv: false
+    use_github_advisories: false
+    typosquat_distance: 1
+    min_package_age_days: 0
+    allowlist: []
+    denylist: []
+
+policy:
+  rules:
+    - detector: secrets.*
+      action: block
+    - detector: supply_chain.direct_url
+      action: block
+    - detector: supply_chain.typosquat
+      action: block
+    - detector: supply_chain.denylist
+      action: block
+    - detector: pii.*
+      action: redact
+    - detector: supply_chain.*
+      action: flag
+    - detector: tool_poisoning.*
+      action: flag
+    - detector: prompt_injection.*
+      action: flag
+  default_action: flag
+
+taint:
+  enabled: true
+  min_length: 12
+  scope: session
+  provenance: true
+
+transports:
+  streamable_http:
+    session_buffer: 512
+    session_idle_seconds: 300
+
+dashboard:
+  enabled: true
+  path: "/_sluice"
+  page_size: 50
+
+audit:
+  sink: sqlite
+  sqlite:
+    path: ~/.sluice/audit.db
+    retention_days: 30
+
+logging:
+  level: info
+  format: json
