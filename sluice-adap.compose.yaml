@@ -1,0 +1,54 @@
+version: 1
+proxy:
+  host: 0.0.0.0
+  port: 8080
+upstreams:
+  - name: echo
+    transport: stdio
+    command: python3
+    args: ["tool.py"]
+routing:
+  default: echo
+detectors:
+  secrets:
+    enabled: true
+  pii:
+    enabled: true
+  tool_poisoning:
+    enabled: false
+  prompt_injection:
+    enabled: false
+  supply_chain:
+    enabled: false
+policy:
+  default_action: pass
+  rules:
+    - detector: pii.email
+      action: pass
+      tool: gmail.send
+      match:
+        principal_id: "user:alice"
+        agent_role: "writer"
+    - detector: pii.*
+      action: block
+      tool: gmail.send
+    - detector: secrets.*
+      action: block
+taint:
+  enabled: false
+egress:
+  enabled: false
+dashboard:
+  enabled: false
+audit:
+  sink: sqlite
+  sqlite:
+    path: trace/sluice-adap.db
+logging:
+  level: warn
+  format: console
+adap:
+  enabled: true
+  verify_signatures: true
+  public_key_path: /etc/sluice/adap-public.pem
+  fail_closed_on_verify: true
