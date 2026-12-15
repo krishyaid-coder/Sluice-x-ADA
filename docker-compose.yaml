@@ -1,0 +1,41 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: adap
+      POSTGRES_PASSWORD: adap
+      POSTGRES_DB: adap
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U adap -d adap"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+
+  sluice:
+    build:
+      context: .
+      dockerfile: Dockerfile.sluice
+    volumes:
+      - ./fixtures/adap-public.pem:/etc/sluice/adap-public.pem:ro
+      - ./trace:/app/trace
+    ports:
+      - "8080:8080"
+
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    environment:
+      ADAP_PG_URL: postgres://adap:adap@postgres:5432/adap
+      SLUICE_URL: http://sluice:8080/
+      GATEWAY_PORT: "5050"
+      ADAP_AUDIENCE: echo-tool
+    volumes:
+      - ./trace:/traces
+    ports:
+      - "5050:5050"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      sluice:
+        condition: service_started

@@ -196,6 +196,29 @@ class LoggingConfig(BaseModel):
     format: Literal["json", "console"] = "json"
 
 
+class AdapConfig(BaseModel):
+    """Optional authority-receipt binding. Off unless a deployment turns it on."""
+
+    enabled: bool = False
+    verify_signatures: bool = False
+    public_key_path: str | None = None
+    fail_closed_on_verify: bool = False
+
+    @model_validator(mode="after")
+    def public_key_required_when_verifying(self) -> AdapConfig:
+        if not self.verify_signatures:
+            return self
+        if not self.public_key_path:
+            raise ValueError("adap.public_key_path is required when adap.verify_signatures is true")
+        from sluice.adap.verifier import load_public_key
+
+        try:
+            load_public_key(self.public_key_path)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
+        return self
+
+
 class SluiceConfig(BaseModel):
     version: int = 1
     include: list[str] = Field(default_factory=list)
@@ -212,6 +235,7 @@ class SluiceConfig(BaseModel):
     otel: OtelConfig = Field(default_factory=OtelConfig)
     audit: AuditConfig = Field(default_factory=AuditConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    adap: AdapConfig = Field(default_factory=AdapConfig)
 
     @field_validator("upstreams")
     @classmethod
