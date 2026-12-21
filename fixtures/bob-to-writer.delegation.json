@@ -1,0 +1,18 @@
+{
+  "delegation_id": "del_user_bob_writer",
+  "issuer": "user:bob",
+  "subject": "agent:writer",
+  "capabilities": [
+    {
+      "action": "echo.gmail.send",
+      "target": "mcp/echo/gmail.send"
+    }
+  ],
+  "constraints": {
+    "tool_definition_hash": "sha256:a3b5f306233371977359ab96aa65f43e4ea6ffda55a3c6fb3bfeb869c1ae8d29"
+  },
+  "issued_at": "2026-12-21T17:04:57.338Z",
+  "expires_at": "2026-12-22T05:04:57.338Z",
+  "aud": "echo-tool",
+  "signature": "Eb5AoXACJ-LMarc_dw22sC37i_tV1N7bDbaYwpX143_sacY9GK1L39I9E6S-INQu7jVpsjoKnYtc1EphnRlmDA"
+}

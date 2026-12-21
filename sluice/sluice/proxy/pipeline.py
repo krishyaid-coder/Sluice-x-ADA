@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
@@ -12,8 +12,10 @@ from sluice.audit import benign
 from sluice.audit.preview import safe_preview
 from sluice.detectors import supply_chain
 from sluice.detectors.base import Hit, ScanContext
+from sluice.detectors.prompt_injection import PromptInjectionDetector
 from sluice.policy.egress import check_egress
 from sluice.policy.engine import bootstrap_detectors, evaluate, resolve_action
+from sluice.policy.tags import is_memory_promotion
 from sluice.proxy.models import AuditEvent, PolicyViolation
 from sluice.session import pseudonym as pseudonym_session
 from sluice.session import taint
@@ -147,7 +149,8 @@ class Pipeline:
         client_ip: str | None = None,
         hits: list[Hit] | None = None,
         extra_values: list[tuple[str, str]] | None = None,
-        adap: dict[str, str] | None = None,
+        rpc_error: bool = False,
+        adap: dict[str, Any] | None = None,
     ) -> None:
         if not self._audit:
             return
@@ -181,6 +184,8 @@ class Pipeline:
                 client_ip=client_ip,
                 propagation=violation.propagation if violation else None,
                 value_hashes=list(dict.fromkeys(hashes)),
+                cite=list(violation.cite) if violation and violation.cite else None,
+                rpc_error=rpc_error,
                 adap=adap,
             )
         )
@@ -360,6 +365,22 @@ class Pipeline:
             return body_reversed, violation
 
         body, violation, hits = evaluate(body_reversed, context, self._cfg, adap=adap_ctx)
+        if method == "tools/call" and is_memory_promotion(self._cfg, upstream, tool):
+            inj_hits = PromptInjectionDetector().scan(
+                body_reversed,
+                ScanContext("response", method, tool, upstream, session_id),
+            )
+            if inj_hits and (violation is None or violation.action != "block"):
+                violation = PolicyViolation(
+                    rule="memory_poison",
+                    detail=(
+                        "Refusing memory write: untrusted instruction-shaped text "
+                        "would be stored and replayed on later turns."
+                    ),
+                    action="block",
+                    detectors=[h.detector_id for h in inj_hits],
+                )
+                hits = list(hits) + inj_hits
         sensitive = bool(hits) or bool(taint.list_marks(session_id) and taint.check(session_id, body))
         if not (violation and violation.action == "block"):
             ident_block = check_egress(
@@ -414,6 +435,12 @@ class Pipeline:
             adap_audit = None
 
         body, violation, hits = evaluate(raw, context, self._cfg, adap=adap_ctx)
+        rpc_error = False
+        try:
+            payload = json.loads(raw)
+            rpc_error = isinstance(payload, dict) and payload.get("error") is not None
+        except (json.JSONDecodeError, AttributeError):
+            rpc_error = False
         if violation is None or violation.action in ("flag", "redact", "pseudonymize"):
             taint.mark_from_hits(
                 session_id,
@@ -440,6 +467,7 @@ class Pipeline:
             latency_us=latency,
             client_ip=client_ip,
             hits=hits,
+            rpc_error=rpc_error,
             adap=adap_audit,
         )
         return body, violation

@@ -13,7 +13,9 @@ ADAP packages are pinned to **0.2.0**. Do not take behavior from the unreleased 
 5. `adap.verify_signatures` is a separate switch. It defaults to false. This harness turns it on.
 6. The contract is a wire shape, not a product.
 7. `adap-core`, `adap-policy`, `adap-receipt`, `adap-gateway`, and `adap-store-postgres` are pinned to 0.2.0 exactly.
-8. One call has one authority decision and one data decision. `call_id` is the only join key.
+8. One call has one authority decision and one data decision. Join keys are `call_id`, `adap_receipt_id`, and `adap_receipt_hash`.
+
+9. The ADAP receipt is an authorization record. Its `executed` or `dispatched` flag means the authority dispatched the call, not that the tool ran. The tool outcome is written to the egress half of the trace, not to the receipt.
 
 ## What 0.2.0 actually exports
 
@@ -34,15 +36,21 @@ Rides on the MCP JSON-RPC request. A tool that does not understand it ignores it
     "agent_role": "writer",
     "actor_type": "non_human_agent",
     "delegation_chain": ["agent:writer"],
+    "delegation_chain_hash": "sha256:...",
     "tool_definition_hash": "sha256:...",
     "intent_hash": "sha256:...",
     "policy_content_hash": "sha256:...",
+    "policy_uri": "policy://echo/gmail-send",
     "call_id": "call_01HXYZ"
   }
 }
 ```
 
 `delegation_chain` is subject ids, parent to child, copied from the receipt's `identity.delegationChain`. It is not a list of delegation ids. On the one-link demo grant the only subject is `agent:writer`. The principal stays in `principal_id`.
+
+`delegation_chain_hash` is `sha256:` plus the SHA-256 of the canonical JSON of `delegation_chain`. The gateway sets it. Sluice would derive the same value if the field were missing, but the gateway carries it to save the derivation.
+
+`policy_uri` is the authority's pinned policy identifier. The gateway sets it from the pinned resolver, not from the request.
 
 `tool_definition_hash`, `intent_hash`, and `policy_content_hash` are `sha256:` plus 64 hex. The receipt stores intent and policy hashes as bare hex. The gateway adds the prefix when it builds this block.
 
@@ -64,9 +72,17 @@ adap:
   verify_signatures: false
   public_key_path: /etc/sluice/adap-public.pem
   fail_closed_on_verify: false
+  require_allow: true
+  bind_intent_hash: true
+  trusted_hop_header: X-Sluice-Authority
+  trusted_hop_secret_env: SLUICE_HOP_SECRET
 ```
 
 If `verify_signatures` is true, the public key file must exist and parse as Ed25519 at startup. If it is false, the file is not read.
+
+`require_allow` rejects a signed `DENY` receipt even if its signature is otherwise valid. `bind_intent_hash` checks that the receipt's `intentHash` matches the canonical hash of the request `params`. Both run after the signature check and go through the same fail-closed/fail-open switch.
+
+`trusted_hop_header` and `trusted_hop_secret_env` lock Sluice to calls that passed through the authority gate. The gateway sets the header on every forward, with the value of the named environment variable. Omit both for local-only runs. A set-one, omit-the-other config is rejected at startup.
 
 The key is the gateway signer's SPKI PEM, the same key that signs receipts. It is a local file, not a URL.
 
@@ -94,9 +110,12 @@ Null when `_adap` was absent or malformed. `call_id` is stored so the two logs j
   "agent_id": "agent:writer",
   "agent_role": "writer",
   "actor_type": "non_human_agent",
+  "delegation_chain": ["agent:writer"],
+  "delegation_chain_hash": "sha256:...",
   "tool_definition_hash": "sha256:...",
   "intent_hash": "sha256:...",
   "policy_content_hash": "sha256:...",
+  "policy_uri": "policy://echo/gmail-send",
   "call_id": "call_01HXYZ",
   "verified": true
 }
@@ -104,35 +123,40 @@ Null when `_adap` was absent or malformed. `call_id` is stored so the two logs j
 
 ## Unified trace
 
-Durations, not per-gate timestamps. One wall-clock `ts`, from the gateway.
+Durations, not per-gate timestamps. One wall-clock `ts` from the gateway. Two gate blocks and a top-level `final_outcome`. On an authority `BLOCK` the `egress_gate` block is omitted, because no data gate ran. `adap_receipt_id` and `adap_receipt_hash` ride on each record as extra join keys so a downstream verifier can cross-check the halves without replaying signature verification.
 
 ```json
 {
   "call_id": "call_01HXYZ",
+  "adap_receipt_id": "rcpt_01HXYZ",
+  "adap_receipt_hash": "sha256:...",
   "tool": "gmail.send",
   "ts": "2026-12-15T10:00:00.000Z",
-  "adap": {
-    "receipt_id": "rcpt_01HXYZ",
+  "authority_gate": {
+    "decision": "ALLOW",
+    "rule": "policy.ruleId=rw.email.send",
+    "outcome": "allowed",
+    "latency_ms": 2.1,
+    "authority_dispatched": true,
     "principal_id": "user:alice",
     "agent_id": "agent:writer",
-    "decision": "ALLOW",
-    "reason": "policy.ruleId=rw.email.send",
-    "latency_ms": 2.1,
     "tool_definition_hash": "sha256:...",
-    "policy_content_hash": "sha256:..."
+    "policy_content_hash": "sha256:...",
+    "policy_uri": "policy://echo/gmail-send"
   },
-  "sluice": {
+  "egress_gate": {
     "decision": "block",
-    "reason": "egress:tainted-email-not-in-allowlist",
+    "rule": "pii.email",
+    "outcome": "blocked",
+    "latency_ms": 0.08,
     "detectors_fired": ["pii.email"],
-    "signature_verified": true,
-    "latency_ms": 0.08
+    "signature_verified": true
   },
-  "final": "blocked"
+  "final_outcome": "blocked"
 }
 ```
 
-`adap.decision` is `ALLOW` or `BLOCK`. `sluice.decision` is Sluice's action (`pass`, `block`, …). `final` is `allowed` or `blocked`. An authority `BLOCK` has `"sluice": null`.
+`authority_gate.decision` is `ALLOW` or `BLOCK`. `egress_gate.decision` is Sluice's action (`pass`, `block`, `redact`, `pseudonymize`, `flag`). `final_outcome` is `allowed`, `blocked`, `redacted`, `pseudonymized`, or `flagged`. An authority `BLOCK` has no `egress_gate` key. `authority_dispatched` means the authority mint path finished, not that the tool ran.
 
 ## Failure behavior
 

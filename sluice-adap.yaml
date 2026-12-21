@@ -52,3 +52,13 @@ adap:
   verify_signatures: true
   public_key_path: fixtures/adap-public.pem
   fail_closed_on_verify: true
+  # After a good signature, enforce the receipt's decision is ALLOW.
+  require_allow: true
+  # See sluice-adap.compose.yaml for the note on bind_intent_hash and
+  # adap-core 0.2.0's compound intent hash. Keep off until the signed intent
+  # is forwarded alongside the receipt.
+  bind_intent_hash: false
+  # Off in the local-run config so demo.sh works without exporting a secret.
+  # The compose config turns both on and shares the secret across services.
+  trusted_hop_header: null
+  trusted_hop_secret_env: null

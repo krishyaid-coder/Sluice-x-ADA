@@ -2,13 +2,22 @@
  * MCP front for ADAP 0.2.0.
  *
  * adap-gateway's createGatewayServer validates config and does not listen.
- * This process calls runAuthorityPath (the same decision function), and on
- * ALLOW forwards the MCP call to Sluice with the signed receipt attached.
+ * This process calls runAuthorityPath (the same decision function) on each
+ * MCP request, then on ALLOW forwards the MCP call to Sluice with the signed
+ * receipt attached.
+ *
+ * The caller presents a signed intent and a signed delegation chain. The
+ * gateway holds no principal keys and does not sign on anyone's behalf. It
+ * holds only its own receipt-signing key. The runtime directory is loaded
+ * from fixtures/directory.json so authority-path verification has every
+ * identity's public SPKI without the gateway being able to forge any of them.
+ *
  * The executor callback returns immediately so the path can seal the receipt
- * before Sluice sees it. The receipt's executed flag therefore means "authority
- * dispatched", not "the echo tool already ran".
+ * before Sluice sees it. The receipt is an authorization record, so its
+ * executed / dispatched flag means "authority dispatched", not "the echo tool
+ * already ran". The tool outcome is written to the egress half of the trace.
  */
-import { createPrivateKey, createPublicKey, randomBytes } from 'node:crypto'
+import { createHash, createPrivateKey, createPublicKey, randomBytes } from 'node:crypto'
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
@@ -19,21 +28,20 @@ import {
   NonceLedger,
   PendingAuthorizationStore,
   SharedNonceLedger,
-  createIdentity,
   hashMcpToolDefinition,
   publicKeyFingerprint,
   runAuthorityPath,
-  signDelegation,
-  signIntent,
   type Identity,
   type NonceStore,
   type SignedDelegation,
+  type SignedIntent,
 } from 'adap-core'
 import {
   PostgresAtomicNonceBackend,
   applyMigrations,
   createPool,
 } from 'adap-store-postgres'
+import type { Pool } from 'pg'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '../..')
@@ -42,6 +50,8 @@ const FIXTURES = process.env.FIXTURES_DIR ?? path.join(ROOT, 'fixtures')
 const AUDIENCE = process.env.ADAP_AUDIENCE ?? 'echo-tool'
 const POLICY_URI = 'policy://echo/gmail-send'
 const SLUICE_URL = process.env.SLUICE_URL ?? 'http://127.0.0.1:8080/'
+const SLUICE_HOP_HEADER = 'X-Sluice-Authority'
+const SLUICE_HOP_SECRET = process.env.SLUICE_HOP_SECRET ?? ''
 const PORT = Number(process.env.GATEWAY_PORT ?? '5050')
 const TRACE_PATH = process.env.TRACE_PATH ?? path.join(ROOT, 'trace', 'gateway.jsonl')
 const KEY_PATH = process.env.ADAP_SIGNING_KEY ?? path.join(FIXTURES, 'demo-signing.pem')
@@ -90,12 +100,57 @@ function iso(date: Date): string {
   return date.toISOString()
 }
 
-async function openLedger(): Promise<NonceStore> {
+interface AdapStore {
+  readonly ledger: NonceStore
+  /** Null when running against the in-memory ledger (no Postgres). */
+  readonly pool: Pool | null
+}
+
+async function openStore(): Promise<AdapStore> {
   const url = process.env.ADAP_PG_URL
-  if (!url) return new NonceLedger()
+  if (!url) return { ledger: new NonceLedger(), pool: null }
   const pool = createPool({ connectionString: url })
   await applyMigrations(pool)
-  return new SharedNonceLedger(new PostgresAtomicNonceBackend({ pool }))
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS adap_grants (
+      issuer_id TEXT NOT NULL,
+      action TEXT NOT NULL,
+      target TEXT NOT NULL,
+      PRIMARY KEY (issuer_id, action, target)
+    )
+  `)
+  return { ledger: new SharedNonceLedger(new PostgresAtomicNonceBackend({ pool })), pool }
+}
+
+/** Idempotent seed so the demo stack boots with the grants it needs. */
+async function seedGrantsIfEmpty(pool: Pool, seed: readonly Grant[]): Promise<void> {
+  const { rows } = await pool.query<{ count: string }>(
+    'SELECT COUNT(*)::text AS count FROM adap_grants',
+  )
+  if (Number(rows[0]?.count ?? '0') > 0) return
+  for (const grant of seed) {
+    await pool.query(
+      'INSERT INTO adap_grants (issuer_id, action, target) VALUES ($1, $2, $3)',
+      [grant.issuerId, grant.action, grant.target],
+    )
+  }
+}
+
+async function loadGrants(pool: Pool): Promise<Set<string>> {
+  const { rows } = await pool.query<{
+    issuer_id: string
+    action: string
+    target: string
+  }>('SELECT issuer_id, action, target FROM adap_grants')
+  const keys = new Set<string>()
+  for (const row of rows) {
+    keys.add(`${row.issuer_id}\u0001${row.action}\u0001${row.target}`)
+  }
+  return keys
+}
+
+function grantKey(issuerId: string, action: string, target: string): string {
+  return `${issuerId}\u0001${action}\u0001${target}`
 }
 
 function writeTrace(event: Record<string, unknown>): void {
@@ -119,49 +174,34 @@ function blockResponse(id: unknown, message: string, data: Record<string, unknow
 
 async function main(): Promise<void> {
   const policy = readJson<Record<string, unknown>>('policy.json')
-  const grants = readJson<Grant[]>('grants.json')
+  const grantsSeed = readJson<Grant[]>('grants.json')
   const signer = signerFromPem(KEY_PATH)
-  const alice = createIdentity('user:alice')
-  const bob = createIdentity('user:bob')
-  const writer = createIdentity('agent:writer')
-  const directory = new Map<string, string>([
-    [alice.id, alice.publicKey],
-    [bob.id, bob.publicKey],
-    [writer.id, writer.publicKey],
-    [signer.id, signer.publicKey],
-  ])
-  const principals = new Map<string, Identity>([
-    [alice.id, alice],
-    [bob.id, bob],
-  ])
+  // Directory is loaded from disk, not generated. The gateway never holds
+  // any principal's private key, so it cannot sign on their behalf. It only
+  // knows their public SPKI for verification.
+  const directoryRaw = readJson<Record<string, string>>('directory.json')
+  const directory = new Map<string, string>(Object.entries(directoryRaw))
+  if (!directory.has(signer.id)) {
+    directory.set(signer.id, signer.publicKey)
+  }
   const resolver = new ImmutablePolicyResolver()
   const pin = resolver.register(policy as never, POLICY_URI)
-  const ledger = await openLedger()
+  const store = await openStore()
+  const { ledger } = store
   const pending = new PendingAuthorizationStore()
   const toolHash = hashMcpToolDefinition(TOOL)
-  const delegationExpiry = iso(new Date(Date.now() + 6 * 60 * 60 * 1000))
 
-  function grantFor(principal: Identity): SignedDelegation {
-    return signDelegation(
-      {
-        delegation_id: `del_${principal.id.replace(':', '_')}_writer`,
-        issuer: principal.id,
-        subject: writer.id,
-        capabilities: [{ action: 'echo.gmail.send', target: 'mcp/echo/gmail.send' }],
-        constraints: { tool_definition_hash: toolHash },
-        issued_at: iso(new Date()),
-        expires_at: delegationExpiry,
-        aud: AUDIENCE,
-      },
-      principal,
-    )
+  // Grants live in one Postgres table. The gateway seeds the table from
+  // fixtures/grants.json on first boot and then loads the whole set into
+  // memory. mayIssueRoot is sync in adap-core 0.2.0, so the on-request path
+  // is an in-memory lookup. Without Postgres (local tests) the seed itself
+  // becomes the live set. Either way there is exactly one table of record.
+  if (store.pool) {
+    await seedGrantsIfEmpty(store.pool, grantsSeed)
   }
-
-  const delegations = new Map<string, SignedDelegation>([
-    [alice.id, grantFor(alice)],
-    [bob.id, grantFor(bob)],
-  ])
-
+  const grantKeys: Set<string> = store.pool
+    ? await loadGrants(store.pool)
+    : new Set(grantsSeed.map((g) => grantKey(g.issuerId, g.action, g.target)))
   const rootAuthority = {
     allowSelfIssuedRoot: false,
     mayIssueRoot: ({
@@ -172,33 +212,40 @@ async function main(): Promise<void> {
       issuerId: string
       subjectId: string
       capabilities: readonly { readonly action: string; readonly target: string }[]
-    }) =>
-      issuerId !== subjectId &&
-      capabilities.length > 0 &&
-      capabilities.every((capability) =>
-        grants.some(
-          (grant) =>
-            grant.issuerId === issuerId &&
-            grant.action === capability.action &&
-            grant.target === capability.target,
-        ),
-      ),
+    }) => {
+      if (issuerId === subjectId) return false
+      if (capabilities.length === 0) return false
+      return capabilities.every((capability) =>
+        grantKeys.has(grantKey(issuerId, capability.action, capability.target)),
+      )
+    },
   }
 
   async function forward(body: unknown): Promise<Record<string, unknown>> {
+    const headers: Record<string, string> = { 'content-type': 'application/json' }
+    if (SLUICE_HOP_SECRET) {
+      headers[SLUICE_HOP_HEADER] = SLUICE_HOP_SECRET
+    }
     const response = await fetch(SLUICE_URL, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers,
       body: JSON.stringify(body),
     })
     return (await response.json()) as Record<string, unknown>
+  }
+
+  function delegationChainHash(chain: readonly string[]): string {
+    const body = JSON.stringify(chain)
+    return 'sha256:' + createHash('sha256').update(body).digest('hex')
   }
 
   function extract(receipt: Record<string, unknown>, callId: string, agentRole: string) {
     const identity = (receipt.identity ?? {}) as Record<string, unknown>
     const execution = (receipt.execution ?? {}) as Record<string, unknown>
     const policyBlock = (receipt.policy ?? {}) as Record<string, unknown>
-    const chain = Array.isArray(identity.delegationChain) ? identity.delegationChain : []
+    const chain = Array.isArray(identity.delegationChain)
+      ? (identity.delegationChain as string[])
+      : []
     return {
       receipt_id: receipt.receiptId,
       principal_id: identity.principalId,
@@ -206,40 +253,60 @@ async function main(): Promise<void> {
       agent_role: agentRole,
       actor_type: typeof identity.actorType === 'string' ? identity.actorType : 'non_human_agent',
       delegation_chain: chain,
+      delegation_chain_hash: delegationChainHash(chain),
       tool_definition_hash: prefixed(execution.toolDefinitionHash),
       intent_hash: prefixed(execution.intentHash),
       policy_content_hash: prefixed(policyBlock.contentHash),
+      policy_uri: typeof policyBlock.uri === 'string' ? (policyBlock.uri as string) : POLICY_URI,
       call_id: callId,
     }
+  }
+
+  function parseChain(value: unknown): SignedDelegation[] {
+    if (!Array.isArray(value)) return []
+    return value.map((entry) => entry as SignedDelegation)
   }
 
   async function authorizeCall(request: Record<string, unknown>): Promise<Record<string, unknown>> {
     const started = performance.now()
     const startedAt = new Date().toISOString()
-    const actor = (request._actor ?? {}) as Record<string, unknown>
+    // The caller presents a signed intent and a signed delegation chain.
+    // The gateway no longer mints these. The authority path verifies both
+    // against the directory. See scripts/mint-fixtures.mjs for the one-shot
+    // mint that produces the delegations, and agent_identity.py for the
+    // intent signer the agent uses at runtime.
+    const presentedIntent = request._intent as SignedIntent | undefined
+    const presentedChain = parseChain(request._delegation_chain)
+    delete request._intent
+    delete request._delegation_chain
+    // Legacy field — accepted only to produce a clean error until all callers
+    // are updated. It is never trusted.
     delete request._actor
-    const principalId = typeof actor.principal_id === 'string' ? actor.principal_id : ''
-    const agentRole = typeof actor.agent_role === 'string' ? actor.agent_role : ''
-    const agentId = typeof actor.agent_id === 'string' ? actor.agent_id : writer.id
+
     const params = (request.params ?? {}) as Record<string, unknown>
     const toolName = typeof params.name === 'string' ? params.name : ''
-    const args = (params.arguments ?? {}) as Record<string, unknown>
     const callId = `call_${randomBytes(16).toString('hex')}`
-    const principal = principals.get(principalId)
-    const delegation = delegations.get(principalId)
+
+    const presentedActor = typeof presentedIntent?.actor === 'string' ? presentedIntent.actor : ''
+    const firstDelegation = presentedChain[0]
+    const presentedPrincipal =
+      typeof firstDelegation?.issuer === 'string' ? firstDelegation.issuer : ''
+    const agentRole = 'writer'
 
     const traceBase = {
       call_id: callId,
       tool: toolName,
       ts: startedAt,
-      principal_id: principalId,
-      agent_id: agentId,
+      principal_id: presentedPrincipal,
+      agent_id: presentedActor,
       tool_definition_hash: toolHash,
       policy_content_hash: prefixed(pin.contentHash),
     }
 
-    if (!principal || !delegation || toolName !== TOOL.tool_name) {
-      const reason = 'ADAP denied this call: no grant for this principal and tool.'
+    if (!presentedIntent || presentedChain.length === 0 || toolName !== TOOL.tool_name) {
+      const reason = presentedIntent
+        ? 'ADAP denied this call: missing signed delegation chain or unsupported tool.'
+        : 'ADAP denied this call: request did not carry a signed _intent.'
       writeTrace({
         ...traceBase,
         receipt_id: null,
@@ -250,25 +317,9 @@ async function main(): Promise<void> {
       return blockResponse(request.id, reason, { call_id: callId })
     }
 
-    const intent = signIntent(
-      {
-        intent_id: `int_${randomBytes(8).toString('hex')}`,
-        actor: writer.id,
-        delegation_chain: [delegation.delegation_id],
-        action: 'echo.gmail.send',
-        target: 'mcp/echo/gmail.send',
-        parameters: args,
-        nonce: randomBytes(16).toString('hex'),
-        issued_at: iso(new Date()),
-        expires_at: iso(new Date(Date.now() + 10 * 60 * 1000)),
-        aud: AUDIENCE,
-      },
-      writer,
-    )
-
     const result = await runAuthorityPath({
-      chain: [delegation],
-      intent,
+      chain: presentedChain,
+      intent: presentedIntent,
       directory,
       policy: policy as never,
       policyUri: POLICY_URI,
@@ -288,16 +339,27 @@ async function main(): Promise<void> {
 
     const receipt = (result.receipt ?? null) as Record<string, unknown> | null
     const execution = (receipt?.execution ?? {}) as Record<string, unknown>
+    const integrity = (receipt?.integrity ?? {}) as Record<string, unknown>
+    const receiptHash =
+      typeof integrity.contentHash === 'string' ? (integrity.contentHash as string) : null
+    const latencyMs = performance.now() - started
     writeTrace({
       ...traceBase,
       receipt_id: receipt?.receiptId ?? null,
+      receipt_hash: receiptHash,
+      // The receipt is an authorization record. `authority_dispatched` is
+      // what the gateway did, not whether the tool ran. The egress block
+      // written to Sluice's audit carries the tool outcome.
+      authority_dispatched: receipt != null,
       decision: result.decision,
+      rule: result.reason ?? null,
       reason: result.reason,
-      latency_ms: performance.now() - started,
+      latency_ms: latencyMs,
       tool_definition_hash: receipt ? prefixed(execution.toolDefinitionHash) : toolHash,
       policy_content_hash: receipt
         ? prefixed(((receipt.policy ?? {}) as { contentHash?: string }).contentHash)
         : traceBase.policy_content_hash,
+      policy_uri: POLICY_URI,
     })
 
     if (result.decision !== 'ALLOW' || receipt == null) {

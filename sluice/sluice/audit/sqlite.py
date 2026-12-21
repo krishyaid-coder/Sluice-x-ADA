@@ -14,6 +14,16 @@ from sluice.session.provenance import PropagationEdge
 
 log = structlog.get_logger()
 
+
+def _cite_from_row(raw: str | None) -> list[str] | None:
+    if not raw:
+        return None
+    parsed = json.loads(raw)
+    if not isinstance(parsed, list):
+        return None
+    keys = [item for item in parsed if isinstance(item, str) and item]
+    return keys or None
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,6 +84,8 @@ class SqliteSink(AuditSink):
             "client_ip": "ALTER TABLE events ADD COLUMN client_ip TEXT",
             "propagation": "ALTER TABLE events ADD COLUMN propagation TEXT",
             "value_hashes": "ALTER TABLE events ADD COLUMN value_hashes TEXT",
+            "cite": "ALTER TABLE events ADD COLUMN cite TEXT",
+            "rpc_error": "ALTER TABLE events ADD COLUMN rpc_error INTEGER DEFAULT 0",
             "adap": "ALTER TABLE events ADD COLUMN adap TEXT",
         }
         for col, sql in migrations.items():
@@ -89,8 +101,8 @@ class SqliteSink(AuditSink):
             INSERT INTO events (
                 ts, session_id, upstream, direction, method, tool,
                 action, detectors, rule, redacted_preview, latency_us,
-                preset_source, client_ip, propagation, value_hashes, adap
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                preset_source, client_ip, propagation, value_hashes, cite, rpc_error, adap
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 now_ms,
@@ -108,6 +120,8 @@ class SqliteSink(AuditSink):
                 event.client_ip,
                 json.dumps(event.propagation) if event.propagation else None,
                 json.dumps(event.value_hashes) if event.value_hashes else None,
+                json.dumps(event.cite) if event.cite else None,
+                1 if event.rpc_error else 0,
                 json.dumps(event.adap) if event.adap else None,
             ),
         )
@@ -180,7 +194,7 @@ class SqliteSink(AuditSink):
         sql = (
             f"SELECT id, ts, session_id, upstream, direction, method, tool, action, "
             f"detectors, rule, redacted_preview, latency_us, preset_source, client_ip, "
-            f"propagation, value_hashes, adap "
+            f"propagation, value_hashes, cite, rpc_error "
             f"FROM events WHERE {' AND '.join(clauses)} ORDER BY ts DESC LIMIT ?"
         )
         params.append(filter.limit)
@@ -195,7 +209,13 @@ class SqliteSink(AuditSink):
     async def stats_last_24h(self) -> dict[str, object]:
         db = await self._conn()
         since = int(time.time() * 1000) - 86_400_000
-        stats: dict[str, object] = {"actions": {}, "detectors": {}, "total": 0}
+        stats: dict[str, object] = {
+            "actions": {},
+            "detectors": {},
+            "total": 0,
+            "tool_calls": 0,
+            "rpc_errors": 0,
+        }
         async with db.execute(
             "SELECT action, COUNT(*) FROM events WHERE ts >= ? GROUP BY action",
             (since,),
@@ -212,6 +232,18 @@ class SqliteSink(AuditSink):
                 for det in json.loads(raw or "[]"):
                     detector_counts[det] = detector_counts.get(det, 0) + 1
             stats["detectors"] = detector_counts
+        async with db.execute(
+            "SELECT COUNT(*) FROM events WHERE ts >= ? AND method = 'tools/call' AND direction = 'request'",
+            (since,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            stats["tool_calls"] = int(row[0]) if row else 0
+        async with db.execute(
+            "SELECT COUNT(*) FROM events WHERE ts >= ? AND rpc_error = 1",
+            (since,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            stats["rpc_errors"] = int(row[0]) if row else 0
         return stats
 
     async def list_sessions(self, limit: int = 50) -> list[dict[str, object]]:
@@ -262,7 +294,7 @@ class SqliteSink(AuditSink):
             """
             SELECT id, ts, session_id, upstream, direction, method, tool, action,
                    detectors, rule, redacted_preview, latency_us, preset_source,
-                   client_ip, propagation, value_hashes, adap
+                   client_ip, propagation, value_hashes, cite, rpc_error, adap
             FROM events
             WHERE session_id = ?
             ORDER BY ts ASC, id ASC
@@ -279,7 +311,7 @@ class SqliteSink(AuditSink):
             """
             SELECT id, ts, session_id, upstream, direction, method, tool, action,
                    detectors, rule, redacted_preview, latency_us, preset_source,
-                   client_ip, propagation, value_hashes, adap
+                   client_ip, propagation, value_hashes, cite, rpc_error, adap
             FROM events WHERE id = ?
             """,
             (event_id,),
@@ -292,7 +324,7 @@ class SqliteSink(AuditSink):
     @staticmethod
     def _row_to_event(row: tuple) -> AuditEvent:
         value_hashes_raw = row[15] if len(row) > 15 else None
-        adap_raw = row[16] if len(row) > 16 else None
+        adap_raw = row[18] if len(row) > 18 else None
         return AuditEvent(
             event_id=row[0],
             ts=row[1],
@@ -310,6 +342,8 @@ class SqliteSink(AuditSink):
             client_ip=row[13],
             propagation=json.loads(row[14]) if row[14] else None,
             value_hashes=json.loads(value_hashes_raw) if value_hashes_raw else [],
+            cite=_cite_from_row(row[16] if len(row) > 16 else None),
+            rpc_error=bool(row[17]) if len(row) > 17 else False,
             adap=json.loads(adap_raw) if adap_raw else None,
         )
 

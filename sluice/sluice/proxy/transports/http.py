@@ -4,7 +4,7 @@ import json
 
 import structlog
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 
 from sluice.config.schema import SluiceConfig
 from sluice.proxy.forwarder import HTTPUpstream
@@ -37,7 +37,52 @@ def create_app(pipeline: Pipeline, router: Router, cfg: SluiceConfig | None = No
             return request.client.host
         return None
 
+    def _check_api_token(request: Request) -> None:
+        """Gate MCP calls with a dashboard-minted Bearer token.
+
+        Rules: if auth is off, pass. If no live tokens have been minted yet,
+        pass (so setup works on first boot). Otherwise require a valid Bearer.
+        """
+        if not (cfg and cfg.dashboard.enabled and cfg.dashboard.auth.enabled):
+            return
+        dash_app = getattr(app.state, "_sluice_dashboard", None)
+        if dash_app is None:
+            return
+        conn = getattr(dash_app.state, "state_conn", None)
+        if conn is None:
+            return
+        from sluice.dashboard import tokens as tokens_mod
+
+        if not tokens_mod.any_live(conn):
+            return
+        auth_h = request.headers.get("Authorization", "")
+        raw = auth_h[7:].strip() if auth_h.lower().startswith("bearer ") else ""
+        if not raw or tokens_mod.verify_raw(conn, raw) is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Missing or invalid Bearer token. Mint one in the dashboard.",
+            )
+
+    def _check_authority_hop(request: Request) -> None:
+        """Lock Sluice to calls coming through the authority gate.
+
+        A no-op unless ``adap.trusted_hop_header`` is set. Returns 403 when
+        the call did not carry the expected shared secret, so an agent cannot
+        skip the authority hop by hitting Sluice directly on :8080.
+        """
+
+        if cfg is None:
+            return
+        from sluice.adap.ingress import authority_hop_blocked
+
+        headers = {k: v for k, v in request.headers.items()}
+        reason = authority_hop_blocked(cfg.adap, headers)
+        if reason is not None:
+            raise HTTPException(status_code=403, detail=f"Authority hop required: {reason}")
+
     async def _handle_proxy(upstream_name: str, request: Request) -> JSONResponse:
+        _check_api_token(request)
+        _check_authority_hop(request)
         session_id = request.headers.get("Mcp-Session-Id") or new_session_id()
         client_ip = _client_ip(request)
         try:
@@ -114,6 +159,7 @@ def create_app(pipeline: Pipeline, router: Router, cfg: SluiceConfig | None = No
 
     @app.get("/u/{upstream_name}")
     async def proxy_sse(upstream_name: str, request: Request):
+        _check_api_token(request)
         if not router.has(upstream_name):
             raise HTTPException(status_code=404, detail=f"Unknown upstream: {upstream_name}")
 
@@ -168,12 +214,25 @@ def create_app(pipeline: Pipeline, router: Router, cfg: SluiceConfig | None = No
     async def health():
         return {"status": "ok", "service": "sluice", "version": __version__}
 
+    @app.get("/")
+    async def browser_root():
+        if cfg and cfg.dashboard.enabled:
+            path = cfg.dashboard.path.rstrip("/") or "/_sluice"
+            return RedirectResponse(url=f"{path}/")
+        return JSONResponse(
+            {
+                "service": "sluice",
+                "hint": "POST JSON-RPC here. Dashboard is off. Health: GET /health",
+            }
+        )
+
     if cfg and cfg.dashboard.enabled:
         from sluice.dashboard.app import create_dashboard
 
         dashboard_app = create_dashboard(cfg, pipeline._audit)
         mount_path = cfg.dashboard.path.rstrip("/") or "/_sluice"
         app.mount(mount_path, dashboard_app)
+        app.state._sluice_dashboard = dashboard_app
 
     return app
 

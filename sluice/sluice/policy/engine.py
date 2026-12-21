@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import fnmatch
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import structlog
 
-from sluice.adap.context import AdapContext
 from sluice.config.schema import SluiceConfig
 from sluice.detectors import (
     pii,  # noqa: F401 — register detector
@@ -24,6 +24,9 @@ from sluice.detectors.base import (
 from sluice.proxy.models import PolicyViolation
 from sluice.session import pseudonym as pseudonym_session
 
+if TYPE_CHECKING:
+    from sluice.adap.context import AdapContext
+
 log = structlog.get_logger()
 
 
@@ -33,6 +36,7 @@ class ResolvedAction:
     rule_detector: str
     preset_source: str | None
     hits: list[Hit]
+    cite: tuple[str, ...] = ()
 
 
 def _enabled_categories(cfg: SluiceConfig) -> set[str]:
@@ -52,24 +56,6 @@ def _enabled_categories(cfg: SluiceConfig) -> set[str]:
 
 def _filter_hits(hits: list[Hit], enabled: set[str]) -> list[Hit]:
     return [h for h in hits if h.detector_id.split(".", 1)[0] in enabled]
-
-
-def _identity_matches(rule, adap: AdapContext | None) -> bool:
-    """Identity fields are extra constraints. No match block means every caller."""
-    match = getattr(rule, "match", None)
-    if match is None:
-        return True
-    principal = match.principal_id
-    role = match.agent_role
-    if principal is None and role is None:
-        return True
-    if adap is None:
-        return False
-    if principal is not None and adap.principal_id != principal:
-        return False
-    if role is not None and adap.agent_role != role:
-        return False
-    return True
 
 
 def _match_rule(
@@ -99,8 +85,13 @@ def _match_rule(
         actual_sink = tool_tag(cfg, upstream, tool)
         if actual_sink != rule.sink_tag:
             return False
-    if not _identity_matches(rule, adap):
-        return False
+    if rule.match is not None:
+        if adap is None:
+            return False
+        if rule.match.principal_id and adap.principal_id != rule.match.principal_id:
+            return False
+        if rule.match.agent_role and adap.agent_role != rule.match.agent_role:
+            return False
     return True
 
 
@@ -137,6 +128,7 @@ def resolve_action(
                 rule_detector=rule.detector,
                 preset_source=rule.preset_source,
                 hits=matching,
+                cite=tuple(rule.cite),
             )
 
     return ResolvedAction(
@@ -162,6 +154,7 @@ def evaluate(
     if resolved is None:
         return raw, None, []
 
+    cite = list(resolved.cite)
     if resolved.action == "block":
         primary = resolved.hits[0]
         log.warning(
@@ -176,6 +169,7 @@ def evaluate(
             action="block",
             detectors=[h.detector_id for h in resolved.hits],
             preset_source=resolved.preset_source,
+            cite=cite,
         ), hits
 
     if resolved.action == "redact":
@@ -197,6 +191,7 @@ def evaluate(
             action="redact",
             detectors=[h.detector_id for h in hits],
             preset_source=resolved.preset_source,
+            cite=cite,
         ), hits
 
     if resolved.action == "pseudonymize":
@@ -221,6 +216,7 @@ def evaluate(
                 action="flag",
                 detectors=[h.detector_id for h in hits],
                 preset_source=resolved.preset_source,
+                cite=cite,
             ), hits
 
         # Response direction: PII hits get a stable per-session pseudonym;
@@ -261,6 +257,7 @@ def evaluate(
             action="pseudonymize",
             detectors=[h.detector_id for h in hits],
             preset_source=resolved.preset_source,
+            cite=cite,
         ), hits
 
     if resolved.action == "flag":
@@ -271,6 +268,7 @@ def evaluate(
             action="flag",
             detectors=[h.detector_id for h in hits],
             preset_source=resolved.preset_source,
+            cite=cite,
         ), hits
 
     return raw, None, hits

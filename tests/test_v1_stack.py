@@ -54,17 +54,42 @@ def _wait_port(port: int, proc: subprocess.Popen, label: str, err_path: Path) ->
     raise RuntimeError(f"{label} did not listen on {port}\n{err_path.read_text(encoding='utf-8', errors='replace')}")
 
 
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from agent_identity import load_delegation, load_signer, sign_intent  # noqa: E402
+
+
+_DELEGATION_PATHS = {
+    "user:alice": ROOT / "fixtures" / "alice-to-writer.delegation.json",
+    "user:bob": ROOT / "fixtures" / "bob-to-writer.delegation.json",
+}
+
+
 def _call(principal: str, arguments: dict, call_id: int) -> dict:
+    """Produce a request body with a signed intent and a signed delegation chain.
+
+    No principal identity is claimed in the body. The gateway infers who the
+    caller is from the delegation it has to verify, which is signed by that
+    principal's own key.
+    """
+
+    signer = load_signer(ROOT / "fixtures" / "writer-signing.pem", "agent:writer")
+    delegation = load_delegation(_DELEGATION_PATHS[principal])
+    intent = sign_intent(
+        signer,
+        action="echo.gmail.send",
+        target="mcp/echo/gmail.send",
+        delegation_ids=[delegation["delegation_id"]],
+        parameters=arguments,
+        audience="echo-tool",
+    )
     return {
         "jsonrpc": "2.0",
         "id": call_id,
         "method": "tools/call",
         "params": {"name": "gmail.send", "arguments": arguments},
-        "_actor": {
-            "principal_id": principal,
-            "agent_id": "agent:writer",
-            "agent_role": "writer",
-        },
+        "_intent": intent,
+        "_delegation_chain": [delegation],
     }
 
 
@@ -73,6 +98,11 @@ def stack(tmp_path: Path):
     node_modules = ROOT / "gateway" / "node_modules" / "adap-core"
     if not node_modules.exists():
         pytest.skip("gateway dependencies are not installed")
+    directory = ROOT / "fixtures" / "directory.json"
+    if not directory.exists():
+        pytest.skip(
+            "fixtures/directory.json is missing. Run `node scripts/mint-fixtures.mjs` first."
+        )
     sluice_port = _free_port()
     gateway_port = _free_port()
     audit = tmp_path / "audit.db"
@@ -150,20 +180,20 @@ def test_three_calls(stack):
     rows = stitch(stack["gateway_log"], stack["audit"])
     by_principal = {}
     for row in rows:
-        by_principal.setdefault(row["adap"]["principal_id"], []).append(row)
+        by_principal.setdefault(row["authority_gate"]["principal_id"], []).append(row)
     alice = by_principal["user:alice"]
-    assert alice[0]["adap"]["decision"] == "ALLOW"
-    assert alice[0]["sluice"]["decision"] == "pass"
-    assert alice[0]["sluice"]["signature_verified"] is True
-    assert alice[0]["final"] == "allowed"
+    assert alice[0]["authority_gate"]["decision"] == "ALLOW"
+    assert alice[0]["egress_gate"]["decision"] == "pass"
+    assert alice[0]["egress_gate"]["signature_verified"] is True
+    assert alice[0]["final_outcome"] == "allowed"
     assert alice[0]["call_id"] and alice[0]["call_id"] != alice[1]["call_id"]
-    assert alice[1]["adap"]["decision"] == "ALLOW"
-    assert alice[1]["sluice"]["decision"] == "block"
-    assert alice[1]["final"] == "blocked"
+    assert alice[1]["authority_gate"]["decision"] == "ALLOW"
+    assert alice[1]["egress_gate"]["decision"] == "block"
+    assert alice[1]["final_outcome"] == "blocked"
     bob = by_principal["user:bob"][0]
-    assert bob["adap"]["decision"] == "BLOCK"
-    assert bob["sluice"] is None
-    assert bob["final"] == "blocked"
+    assert bob["authority_gate"]["decision"] == "BLOCK"
+    assert "egress_gate" not in bob
+    assert bob["final_outcome"] == "blocked"
 
     out = ROOT / "traces"
     out.mkdir(exist_ok=True)

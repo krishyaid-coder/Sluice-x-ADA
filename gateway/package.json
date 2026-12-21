@@ -11,5 +11,8 @@
     "adap-policy": "0.2.0",
     "adap-receipt": "0.2.0",
     "adap-store-postgres": "0.2.0"
+  },
+  "devDependencies": {
+    "typescript": "5.5"
   }
 }

@@ -15,11 +15,17 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.sluice
+    environment:
+      # Shared secret proving a call came through the authority gate. Sluice
+      # refuses any MCP request that does not carry this on X-Sluice-Authority.
+      SLUICE_HOP_SECRET: ${SLUICE_HOP_SECRET:-dev-hop-secret-change-me}
     volumes:
       - ./fixtures/adap-public.pem:/etc/sluice/adap-public.pem:ro
       - ./trace:/app/trace
-    ports:
-      - "8080:8080"
+    # No host port. The gateway reaches Sluice over the compose network only.
+    # Publishing :8080 would let an agent skip the authority gate.
+    expose:
+      - "8080"
 
   gateway:
     build:
@@ -30,6 +36,7 @@ services:
       SLUICE_URL: http://sluice:8080/
       GATEWAY_PORT: "5050"
       ADAP_AUDIENCE: echo-tool
+      SLUICE_HOP_SECRET: ${SLUICE_HOP_SECRET:-dev-hop-secret-change-me}
     volumes:
       - ./trace:/traces
     ports:
