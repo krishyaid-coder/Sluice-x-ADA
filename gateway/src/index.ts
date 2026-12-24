@@ -96,6 +96,20 @@ function prefixed(value: unknown): string {
   return text.startsWith('sha256:') ? text : `sha256:${text}`
 }
 
+/**
+ * Canonical JSON string with recursively sorted keys. Used to compare the
+ * parameters the caller signed in the intent against what the agent actually
+ * sent in the MCP params.arguments, so a swapped body cannot ride a valid
+ * signature through the gate.
+ */
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']'
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record).sort()
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJson(record[k])).join(',') + '}'
+}
+
 function iso(date: Date): string {
   return date.toISOString()
 }
@@ -317,6 +331,35 @@ async function main(): Promise<void> {
       return blockResponse(request.id, reason, { call_id: callId })
     }
 
+    // Swapped-body check. A valid signature over a benign _intent must not let
+    // a caller forward a different MCP params.arguments. The intent's action
+    // and parameters must line up with what the agent is actually invoking.
+    const intentAction = typeof presentedIntent.action === 'string' ? presentedIntent.action : ''
+    const requestedArgs = (params.arguments ?? {}) as Record<string, unknown>
+    if (intentAction !== toolName) {
+      const reason = 'ADAP denied this call: signed intent action does not match MCP tool name.'
+      writeTrace({
+        ...traceBase,
+        receipt_id: null,
+        decision: 'BLOCK',
+        reason,
+        latency_ms: performance.now() - started,
+      })
+      return blockResponse(request.id, reason, { call_id: callId })
+    }
+    if (canonicalJson(presentedIntent.parameters ?? {}) !== canonicalJson(requestedArgs)) {
+      const reason =
+        'ADAP denied this call: signed intent parameters do not match MCP params.arguments.'
+      writeTrace({
+        ...traceBase,
+        receipt_id: null,
+        decision: 'BLOCK',
+        reason,
+        latency_ms: performance.now() - started,
+      })
+      return blockResponse(request.id, reason, { call_id: callId })
+    }
+
     const result = await runAuthorityPath({
       chain: presentedChain,
       intent: presentedIntent,
@@ -349,8 +392,10 @@ async function main(): Promise<void> {
       receipt_hash: receiptHash,
       // The receipt is an authorization record. `authority_dispatched` is
       // what the gateway did, not whether the tool ran. The egress block
-      // written to Sluice's audit carries the tool outcome.
-      authority_dispatched: receipt != null,
+      // written to Sluice's audit carries the tool outcome. A signed BLOCK
+      // receipt has a receipt but was not dispatched, so gate on the decision
+      // too.
+      authority_dispatched: result.decision === 'ALLOW' && receipt != null,
       decision: result.decision,
       rule: result.reason ?? null,
       reason: result.reason,
