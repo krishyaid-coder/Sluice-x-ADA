@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
 from pathlib import Path
 
 import structlog
@@ -34,7 +33,6 @@ register_report(app)
 
 def _setup_logging(level: str = "info") -> None:
     structlog.configure(
-        logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
         wrapper_class=structlog.make_filtering_bound_logger(
             getattr(__import__("logging"), level.upper(), 20)
         ),
@@ -233,6 +231,25 @@ def doctor_cmd(
     sessions = store.session_count() if store else 0
     typer.echo(f"taint sessions in memory: {sessions}")
     typer.echo("doctor: ok")
+
+
+@app.command("compact")
+def compact_cmd(
+    config: Path | None = typer.Option(None, "--config"),
+    session: str = typer.Option(..., "--session", help="Session whose taint set to apply"),
+) -> None:
+    """Redact remembered secrets from stdin before a summarizer runs."""
+    from sluice.session import taint as taint_mod
+    from sluice.session.compact import compact_text
+
+    config_path = find_config(str(config) if config else None)
+    cfg = load_config(config_path)
+    taint_mod.configure(cfg)
+    text = typer.get_text_stream("stdin").read()
+    body, n = compact_text(session, text)
+    typer.echo(body, nl=False)
+    if n:
+        typer.echo(f"\n# sluice compact: replaced {n} tainted span(s)", err=True)
 
 
 @app.command("version")

@@ -2,17 +2,20 @@ from __future__ import annotations
 
 import json
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from sluice.adap.context import AdapContext, parse_adap_context
+from sluice.adap.context import AdapContext
+from sluice.adap.ingress import AdapBinding, resolve_adap_ingress
 from sluice.audit import benign
 from sluice.audit.preview import safe_preview
 from sluice.detectors import supply_chain
 from sluice.detectors.base import Hit, ScanContext
+from sluice.detectors.prompt_injection import PromptInjectionDetector
 from sluice.policy.egress import check_egress
 from sluice.policy.engine import bootstrap_detectors, evaluate, resolve_action
+from sluice.policy.tags import is_memory_promotion
 from sluice.proxy.models import AuditEvent, PolicyViolation
 from sluice.session import pseudonym as pseudonym_session
 from sluice.session import taint
@@ -35,6 +38,7 @@ class Pipeline:
         supply_chain.configure(cfg)
         if cfg.audit.sink in ("sqlite", "both", "all"):
             benign.configure(cfg.audit.sqlite.path)
+        self._adap_by_session: dict[str, AdapBinding] = {}
 
     def _reverse_pseudonyms(
         self, raw: str, session_id: str
@@ -145,7 +149,8 @@ class Pipeline:
         client_ip: str | None = None,
         hits: list[Hit] | None = None,
         extra_values: list[tuple[str, str]] | None = None,
-        adap: dict[str, str] | None = None,
+        rpc_error: bool = False,
+        adap: dict[str, Any] | None = None,
     ) -> None:
         if not self._audit:
             return
@@ -179,6 +184,8 @@ class Pipeline:
                 client_ip=client_ip,
                 propagation=violation.propagation if violation else None,
                 value_hashes=list(dict.fromkeys(hashes)),
+                cite=list(violation.cite) if violation and violation.cite else None,
+                rpc_error=rpc_error,
                 adap=adap,
             )
         )
@@ -195,8 +202,24 @@ class Pipeline:
         method = self._method_from_raw(raw)
         tool = self._tool_from_raw(raw)
         context = ScanContext("request", method, tool, upstream, session_id)
-        adap_ctx = parse_adap_context(raw)
-        adap_audit = adap_ctx.to_audit() if adap_ctx else None
+        binding = resolve_adap_ingress(raw, self._cfg.adap)
+        self._adap_by_session[session_id] = binding
+        raw = binding.raw
+        adap_ctx = binding.match
+        adap_audit = binding.audit
+        if binding.block is not None:
+            latency = (time.perf_counter_ns() - start) // 1000
+            await self._audit_write(
+                session_id=session_id,
+                upstream=upstream,
+                direction="request",
+                raw=raw,
+                violation=binding.block,
+                latency_us=latency,
+                client_ip=client_ip,
+                adap=adap_audit,
+            )
+            return raw, binding.block
 
         # Reverse-pseudonym pass first. AI-authored outbound may contain
         # pseudonyms like EMAIL_A that need to become the real value before
@@ -342,6 +365,22 @@ class Pipeline:
             return body_reversed, violation
 
         body, violation, hits = evaluate(body_reversed, context, self._cfg, adap=adap_ctx)
+        if method == "tools/call" and is_memory_promotion(self._cfg, upstream, tool):
+            inj_hits = PromptInjectionDetector().scan(
+                body_reversed,
+                ScanContext("response", method, tool, upstream, session_id),
+            )
+            if inj_hits and (violation is None or violation.action != "block"):
+                violation = PolicyViolation(
+                    rule="memory_poison",
+                    detail=(
+                        "Refusing memory write: untrusted instruction-shaped text "
+                        "would be stored and replayed on later turns."
+                    ),
+                    action="block",
+                    detectors=[h.detector_id for h in inj_hits],
+                )
+                hits = list(hits) + inj_hits
         sensitive = bool(hits) or bool(taint.list_marks(session_id) and taint.check(session_id, body))
         if not (violation and violation.action == "block"):
             ident_block = check_egress(
@@ -382,11 +421,26 @@ class Pipeline:
         if tool is None:
             tool = self._tool_from_raw(raw) if method == "tools/call" else None
         context = ScanContext("response", method, tool, upstream, session_id)
-        # The response body does not repeat ``_adap``. The transport passes the
-        # context it parsed off the request so this decision stays on the same call.
-        adap_ctx = adap if adap is not None else parse_adap_context(raw)
+        # The response body does not repeat ``_adap``. The request path stashed
+        # the verified context for this session.
+        binding = self._adap_by_session.get(session_id)
+        if adap is not None:
+            adap_ctx = adap
+            adap_audit = adap.to_audit(False)
+        elif binding is not None:
+            adap_ctx = binding.match
+            adap_audit = binding.audit
+        else:
+            adap_ctx = None
+            adap_audit = None
 
         body, violation, hits = evaluate(raw, context, self._cfg, adap=adap_ctx)
+        rpc_error = False
+        try:
+            payload = json.loads(raw)
+            rpc_error = isinstance(payload, dict) and payload.get("error") is not None
+        except (json.JSONDecodeError, AttributeError):
+            rpc_error = False
         if violation is None or violation.action in ("flag", "redact", "pseudonymize"):
             taint.mark_from_hits(
                 session_id,
@@ -413,7 +467,8 @@ class Pipeline:
             latency_us=latency,
             client_ip=client_ip,
             hits=hits,
-            adap=adap_ctx.to_audit() if adap_ctx else None,
+            rpc_error=rpc_error,
+            adap=adap_audit,
         )
         return body, violation
 

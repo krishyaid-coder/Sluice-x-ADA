@@ -9,6 +9,8 @@ from typing import Any
 from sluice.audit.sink import AuditSink
 from sluice.audit.sqlite import SqliteSink
 from sluice.audit.stdout import ChainedSink
+from sluice.audit.traffic import TrafficReport, build_traffic
+from sluice.compliance.view import CitationReport
 from sluice.proxy.models import AuditEvent
 from sluice.session.provenance import extract_string_paths, parse_json_safe, value_hash
 
@@ -73,7 +75,10 @@ class SessionReport:
     detectors_fired: dict[str, int] = field(default_factory=dict)
     injections_detected: int = 0
     receipt_ids: list[str] = field(default_factory=list)
+    adap_events: list[dict[str, Any]] = field(default_factory=list)
     empty: bool = False
+    citation_report: CitationReport | None = None
+    traffic: TrafficReport = field(default_factory=TrafficReport)
 
 
 def validate_session_id(session_id: str) -> str:
@@ -173,6 +178,8 @@ def build_session_report(session_id: str, events: list[AuditEvent]) -> SessionRe
     detector_counts: Counter[str] = Counter()
     injections = 0
     receipt_ids: list[str] = []
+    adap_events: list[dict[str, Any]] = []
+    seen_receipts: set[str] = set()
 
     by_hash: dict[str, list[AuditEvent]] = {}
     hash_order: list[str] = []
@@ -181,8 +188,10 @@ def build_session_report(session_id: str, events: list[AuditEvent]) -> SessionRe
         if event.direction == "request":
             requests += 1
         receipt_id = (event.adap or {}).get("receipt_id")
-        if receipt_id:
+        if receipt_id and receipt_id not in seen_receipts:
+            seen_receipts.add(receipt_id)
             receipt_ids.append(receipt_id)
+            adap_events.append(dict(event.adap or {}))
         if event.action == "block":
             actions.blocked += 1
         elif event.action == "redact":
@@ -243,7 +252,9 @@ def build_session_report(session_id: str, events: list[AuditEvent]) -> SessionRe
         detectors_fired=detectors,
         injections_detected=injections,
         receipt_ids=receipt_ids,
+        adap_events=adap_events,
         empty=False,
+        traffic=build_traffic(events),
     )
 
 
@@ -259,6 +270,26 @@ async def load_recent_reports(sink: SqliteSink, last: int) -> list[SessionReport
     for session_id in ids:
         reports.append(await load_session_report(sink, session_id))
     return reports
+
+
+def _adap_summary(report: SessionReport) -> dict[str, Any] | None:
+    events = report.adap_events
+    if not events:
+        return None
+    unverified: dict[str, int] = {}
+    verified = 0
+    for item in events:
+        if item.get("verified") is True:
+            verified += 1
+        elif item.get("verified") == "unverified":
+            reason = str(item.get("verify_reason") or "unspecified")
+            unverified[reason] = unverified.get(reason, 0) + 1
+    return {
+        "observed": len(events),
+        "verified": verified,
+        "unverified": sum(unverified.values()),
+        "unverified_reasons": unverified,
+    }
 
 
 def report_to_json_dict(report: SessionReport) -> dict[str, Any]:
@@ -285,7 +316,7 @@ def report_to_json_dict(report: SessionReport) -> dict[str, Any]:
             }
         values.append(entry)
 
-    return {
+    payload = {
         "session_id": report.session_id,
         "started_at": report.started_at,
         "ended_at": report.ended_at,
@@ -305,5 +336,54 @@ def report_to_json_dict(report: SessionReport) -> dict[str, Any]:
         "sensitive_values": values,
         "detectors_fired": dict(report.detectors_fired),
         "injections_detected": report.injections_detected,
+        "traffic": {
+            "requests": report.traffic.requests,
+            "tool_calls": report.traffic.tool_calls,
+            "blocked": report.traffic.blocked,
+            "tool_errors": report.traffic.tool_errors,
+            "passed": report.traffic.passed,
+            "retries": report.traffic.retries,
+            "orphan_reads": report.traffic.orphan_reads,
+            "by_method": dict(report.traffic.by_method),
+            "by_upstream": dict(report.traffic.by_upstream),
+            "by_tool": [
+                {
+                    "tool": row.tool,
+                    "calls": row.calls,
+                    "blocked": row.blocked,
+                    "tool_errors": row.tool_errors,
+                    "retries": row.retries,
+                }
+                for row in report.traffic.by_tool
+            ],
+        },
         "receipt_ids": list(report.receipt_ids),
+        "adap": _adap_summary(report),
     }
+    if report.citation_report is not None:
+        block = report.citation_report
+        payload["citations"] = {
+            "resolved": block.resolved,
+            "unresolved": block.unresolved,
+            "reasons": dict(block.reasons),
+            "auth_note": block.auth_note,
+            "hint": block.hint,
+            "events": [
+                {
+                    "action": item.action,
+                    "rule": item.rule,
+                    "as_of": item.as_of,
+                    "lines": [
+                        {
+                            "key": line.key,
+                            "text": line.text,
+                            "reason": line.reason,
+                            "version_label": line.version_label,
+                        }
+                        for line in item.lines
+                    ],
+                }
+                for item in block.events
+            ],
+        }
+    return payload

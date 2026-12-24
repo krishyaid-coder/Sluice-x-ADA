@@ -1,0 +1,7 @@
+[
+  {
+    "issuerId": "user:alice",
+    "action": "echo.gmail.send",
+    "target": "mcp/echo/gmail.send"
+  }
+]

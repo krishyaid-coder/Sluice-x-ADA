@@ -6,3 +6,5 @@ __pycache__/
 trace/*
 !trace/stitch.py
 *.db
+gateway/node_modules/
+traces/*.json

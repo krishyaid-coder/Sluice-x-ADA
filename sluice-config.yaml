@@ -49,3 +49,7 @@ audit:
 logging:
   level: warn
   format: console
+adap:
+  enabled: true
+  verify_signatures: false
+  fail_closed_on_verify: false

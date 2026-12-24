@@ -116,8 +116,11 @@ def test_stitch_joins_on_call_id(tmp_path: Path):
     conn.close()
 
     rows = stitch(terminal_path, audit_path)
-    assert rows[0]["outcome"] == "denied_by_sluice"
-    assert rows[0]["sluice"]["receipt_id"] == "rcpt_a"
-    assert rows[0]["receipt_id"] == "rcpt_a"
-    assert rows[1]["outcome"] == "denied_by_terminal"
-    assert rows[1]["sluice"] is None
+    assert rows[0]["final_outcome"] == "blocked"
+    assert rows[0]["authority_gate"]["decision"] == "ALLOW"
+    assert rows[0]["adap_receipt_id"] == "rcpt_a"
+    assert rows[0]["egress_gate"]["decision"] == "block"
+    assert rows[0]["call_id"] == "call_a"
+    assert rows[1]["final_outcome"] == "blocked"
+    assert rows[1]["authority_gate"]["decision"] == "BLOCK"
+    assert "egress_gate" not in rows[1]

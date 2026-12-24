@@ -5,7 +5,6 @@ import sys
 
 import structlog
 
-from sluice.adap.context import parse_adap_context
 from sluice.proxy.pipeline import Pipeline
 from sluice.proxy.router import Router, new_session_id
 
@@ -27,7 +26,6 @@ class StdioTransport:
                 continue
 
             req_id = pipeline.request_id_from_raw(line)
-            adap_ctx = parse_adap_context(line)
             clean, violation = await pipeline.inspect_request(
                 line, session_id=self._session_id, upstream=upstream
             )
@@ -61,7 +59,6 @@ class StdioTransport:
                 upstream=upstream,
                 method=method,
                 tool=req_tool,
-                adap=adap_ctx,
             )
 
             if resp_violation and resp_violation.action == "block":

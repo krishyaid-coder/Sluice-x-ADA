@@ -1,0 +1,7 @@
+FROM python:3.13-slim
+WORKDIR /app
+COPY sluice /app/sluice
+COPY tool.py sluice-adap.compose.yaml /app/
+RUN pip install --no-cache-dir ./sluice
+EXPOSE 8080
+CMD ["sluice", "serve", "--config", "sluice-adap.compose.yaml", "--host", "0.0.0.0", "--port", "8080"]

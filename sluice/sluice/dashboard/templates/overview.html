@@ -1,51 +1,91 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>Sluice Dashboard</title>
-  <link rel="stylesheet" href="static/style.css">
-</head>
-<body>
-  <header>
-    <h1>Sluice</h1>
-    <nav>
-      <a href="./">Overview</a>
-      <a href="events">Events</a>
-      <a href="sessions">Sessions</a>
-    </nav>
-  </header>
-  <main>
-    <h2>Last 24 hours</h2>
-    <p class="muted">Total events: {{ stats.total }}</p>
-    <section class="grid">
-      <article>
-        <h3>By action</h3>
-        <ul>
-          {% for action, count in stats.actions.items() %}
-          <li><a href="/events?action={{ action }}">{{ action }}</a>: {{ count }}</li>
-          {% else %}
-          <li class="muted">No events yet.</li>
-          {% endfor %}
-        </ul>
-      </article>
-      <article>
-        <h3>Top detectors</h3>
-        <ul>
-          {% for detector, count in stats.detectors.items() %}
-          <li>{{ detector }}: {{ count }}</li>
-          {% else %}
-          <li class="muted">No detector hits yet.</li>
-          {% endfor %}
-        </ul>
-      </article>
-      <article>
-        <h3>Runtime</h3>
-        <ul>
-          <li>Active taint sessions: {{ active_sessions }}</li>
-          <li>Config version: {{ version }}</li>
-        </ul>
-      </article>
-    </section>
-  </main>
-</body>
-</html>
+{% extends "base.html" %}
+{% block body %}
+
+<section class="sec">
+  <div class="sec-head">
+    <div class="sec-tag">01 / Today</div>
+    <h2 class="sec-title">What the gate saw.</h2>
+    <div class="sec-cite">Window, last 24h</div>
+  </div>
+
+  <div class="hero-grid">
+    <aside class="hero-aside">
+      <span class="label">Signed in</span>
+      <div>{{ signed_in_as }}</div>
+      <span class="label">Active taint sessions</span>
+      <div><span class="v">{{ active_sessions }}</span></div>
+      <span class="label">Events seen (24h)</span>
+      <div><span class="v">{{ events_total }}</span></div>
+      <span class="label">Tool calls (24h)</span>
+      <div><span class="v">{{ stats.tool_calls or 0 }}</span></div>
+      <span class="label">RPC errors (24h)</span>
+      <div><span class="v">{{ stats.rpc_errors or 0 }}</span></div>
+    </aside>
+
+    <div class="hero-main">
+      <div class="hero-stat">
+        <div class="hero-number" data-count="{{ blocked_today }}">0</div>
+        <div class="hero-unit">refused<br>in 24h</div>
+      </div>
+      <p class="hero-sub">
+        Egress attempts the gate refused in the last twenty-four hours. Detector-driven blocks, taint-driven blocks, and identity allowlist failures all land in this count.
+      </p>
+      <div class="hero-callout">
+        sluice is up. {{ events_total }} events observed over 24h. {{ blocked_today }} of them did not leave.
+        <div class="sig">journal, auto-generated.</div>
+      </div>
+    </div>
+
+    <aside class="hero-right">
+      <div class="tally">
+        <div class="tally-k">Block actions</div>
+        <div class="tally-v">{{ stats.actions.block or 0 }}</div>
+      </div>
+      <div class="tally">
+        <div class="tally-k">Redact actions</div>
+        <div class="tally-v">{{ stats.actions.redact or 0 }}</div>
+      </div>
+      <div class="tally">
+        <div class="tally-k">Allow actions</div>
+        <div class="tally-v">{{ stats.actions.pass or 0 }}</div>
+      </div>
+    </aside>
+  </div>
+</section>
+
+<section class="sec">
+  <div class="sec-head">
+    <div class="sec-tag">02 / Quick links</div>
+    <h2 class="sec-title">From here, anywhere.</h2>
+    <div class="sec-cite">Keep going</div>
+  </div>
+
+  <div class="qlinks">
+    <a class="qlink" href="{{ mount }}/events">
+      <div class="qlink-k">Events</div>
+      <div class="qlink-v">Timeline, filterable</div>
+    </a>
+    <a class="qlink" href="{{ mount }}/workmap">
+      <div class="qlink-k">Workmap</div>
+      <div class="qlink-v">Session, step by step</div>
+    </a>
+    <a class="qlink" href="{{ mount }}/sessions">
+      <div class="qlink-k">Sessions</div>
+      <div class="qlink-v">Per-session audit</div>
+    </a>
+    <a class="qlink" href="{{ mount }}/tokens">
+      <div class="qlink-k">Tokens</div>
+      <div class="qlink-v">Mint and revoke</div>
+    </a>
+    <a class="qlink" href="{{ mount }}/connect">
+      <div class="qlink-k">Connect</div>
+      <div class="qlink-v">Claude Desktop, Cursor</div>
+    </a>
+    <a class="qlink" href="{{ mount }}/features">
+      <div class="qlink-k">Features</div>
+      <div class="qlink-v">What the gate does</div>
+    </a>
+  </div>
+</section>
+
+{% endblock %}

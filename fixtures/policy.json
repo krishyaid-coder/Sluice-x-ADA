@@ -1,0 +1,15 @@
+{
+  "version": "1.0.0",
+  "policyName": "echo-gmail-send",
+  "description": "Allow echo.gmail.send. Every other action is blocked.",
+  "targetAgents": ["*"],
+  "defaultAction": "BLOCK",
+  "rules": [
+    {
+      "ruleId": "rw.email.send",
+      "action": "ALLOW",
+      "condition": "tool.name == 'echo.gmail.send'",
+      "alertSeverity": "LOW"
+    }
+  ]
+}

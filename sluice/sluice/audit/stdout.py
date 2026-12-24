@@ -24,7 +24,6 @@ class StdoutSink(AuditSink):
             action=event.action,
             detectors=event.detectors,
             rule=event.rule,
-            receipt_id=(event.adap or {}).get("receipt_id"),
         )
 
     async def query(self, filter: AuditFilter):

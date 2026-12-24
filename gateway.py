@@ -61,6 +61,12 @@ def _new_id(prefix: str) -> str:
     return prefix + "".join(reversed(chars))
 
 
+def _prefixed(value: str) -> str:
+    if value.startswith("sha256:"):
+        return value
+    return "sha256:" + value
+
+
 def delegation_id(principal_id: str, agent_role: str) -> str:
     who = principal_id.split(":")[-1]
     return f"del_{who}_{agent_role}"
@@ -145,8 +151,11 @@ class PlayTerminal:
             "agent_id": agent_id or "unknown",
             "agent_role": role or "unknown",
             "tool": tool,
-            "delegation_chain": [did],
             "tool_definition_hash": self.tool_hash,
+            "intent_hash": _prefixed(receipt["execution"]["intentHash"]),
+            "policy_content_hash": _prefixed(receipt["policy"]["contentHash"]),
+            "reason": receipt["decision"]["reason"],
+            "ts": receipt["decidedAt"],
         }
         if record:
             self._append(self._trace_path, trace)
@@ -191,8 +200,11 @@ class PlayTerminal:
             "principal_id": principal,
             "agent_id": agent_id,
             "agent_role": role,
-            "delegation_chain": [did],
+            "actor_type": "non_human_agent",
+            "delegation_chain": [agent_id],
             "tool_definition_hash": self.tool_hash,
+            "intent_hash": _prefixed(receipt["execution"]["intentHash"]),
+            "policy_content_hash": _prefixed(receipt["policy"]["contentHash"]),
             "call_id": call_id,
         }
         return TerminalResult(

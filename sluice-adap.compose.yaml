@@ -1,0 +1,69 @@
+version: 1
+proxy:
+  host: 0.0.0.0
+  port: 8080
+upstreams:
+  - name: echo
+    transport: stdio
+    command: python3
+    args: ["tool.py"]
+routing:
+  default: echo
+detectors:
+  secrets:
+    enabled: true
+  pii:
+    enabled: true
+  tool_poisoning:
+    enabled: false
+  prompt_injection:
+    enabled: false
+  supply_chain:
+    enabled: false
+policy:
+  default_action: pass
+  rules:
+    - detector: pii.email
+      action: pass
+      tool: gmail.send
+      match:
+        principal_id: "user:alice"
+        agent_role: "writer"
+    - detector: pii.*
+      action: block
+      tool: gmail.send
+    - detector: secrets.*
+      action: block
+taint:
+  enabled: false
+egress:
+  enabled: false
+dashboard:
+  enabled: false
+audit:
+  sink: sqlite
+  sqlite:
+    path: trace/sluice-adap.db
+logging:
+  level: warn
+  format: console
+adap:
+  enabled: true
+  verify_signatures: true
+  public_key_path: /etc/sluice/adap-public.pem
+  fail_closed_on_verify: true
+  # After a good signature, enforce the receipt's decision is ALLOW.
+  require_allow: true
+  # bind_intent_hash checks Sluice's canonical hash of the request params
+  # against the receipt's intent hash. adap-core 0.2.0 hashes the full signed
+  # intent (actor, nonce, delegation chain, parameters, timestamps), not just
+  # params, so turning this on would need the signed intent to be forwarded
+  # too. For now, the receipt signature plus the extract-to-receipt match in
+  # Sluice, plus ADAP's nonce ledger, cover the replay-with-swapped-body case.
+  bind_intent_hash: false
+  # Reject requests that did not pass through the authority gate. The gateway
+  # sets this header on every forward. Without it, publishing Sluice on a host
+  # port (dev only) still refuses calls, so the only live path is through
+  # the authority service.
+  trusted_hop_header: X-Sluice-Authority
+  trusted_hop_secret_env: SLUICE_HOP_SECRET
