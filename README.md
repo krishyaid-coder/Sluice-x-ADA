@@ -1,5 +1,7 @@
 Sluice sits behind an ADAP authority gate. The gate decides whether this agent may make the call. Sluice decides whether that allowed call carries something sensitive. Both leave an audit record, joined by `call_id`, `adap_receipt_id`, and `adap_receipt_hash`. The ADAP receipt is an authorization record. The tool outcome is written to the egress half of the trace, not to the receipt.
 
+
+![One call: ADAP decides, Sluice enforces, both logs join on call_id, receipt_id, and receipt hash](docs/assets/call-flow.png)
 The v1 stack uses ADAP **0.2.0** (`runAuthorityPath` from `adap-core`, not the unreleased main line). `createGatewayServer` in that release does not listen, so `gateway/` is a small MCP front that signs a real receipt and forwards only on `ALLOW`. The contract is [docs/wire-contract-v1.md](docs/wire-contract-v1.md). Sluice verifies the receipt in-process when `adap.verify_signatures` is on. It does not call the network to do that.
 
 The 30-second demo below still uses the local play terminal, which is a mock. It does not verify a seal. The compose stack and `gateway/` are the 0.2.0 path.
