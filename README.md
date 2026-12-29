@@ -1,7 +1,33 @@
 Sluice sits behind an ADAP authority gate. The gate decides whether this agent may make the call. Sluice decides whether that allowed call carries something sensitive. Both leave an audit record, joined by `call_id`, `adap_receipt_id`, and `adap_receipt_hash`. The ADAP receipt is an authorization record. The tool outcome is written to the egress half of the trace, not to the receipt.
 
+```mermaid
+flowchart TD
+  agent["1. Agent<br/>Holds the writer key. Signs one intent per call.<br/>Attaches the pre-signed delegation chain Alice to writer."]
+  gateway["2. ADAP gateway (adap-core 0.2.0, runAuthorityPath)<br/>Verifies the signed intent and the chain.<br/>Looks up grants in Postgres via mayIssueRoot.<br/>Runs the policy. Mints a signed receipt."]
+  pg[("adap_grants<br/>Postgres")]
+  block2a["2a. Decision BLOCK<br/>Receipt is still signed.<br/>Gateway writes an authority audit row.<br/>Request never reaches Sluice."]
+  forward["3. Gateway forwards on ALLOW only<br/>Body carries the ten-field _adap block and signed _adap_receipt.<br/>Header X-Sluice-Authority carries SLUICE_HOP_SECRET."]
+  sgate["4. Sluice authority check<br/>Hop secret must match, else 403.<br/>Receipt signature must verify.<br/>decision.action must be ALLOW.<br/>Extract must match the receipt field for field."]
+  sscan["5. Sluice egress scan<br/>Detectors: secrets, PII, prompt injection, supply chain, session taint.<br/>Identity-scoped rules can key off principal_id and agent_role."]
+  eblock["5a. Sluice blocks<br/>Egress audit row with the detector that fired."]
+  epass["5b. Sluice passes<br/>Egress audit row.<br/>Tool call goes through."]
+  tool["6. MCP tool<br/>Mailbox, file store, payment, whatever."]
+  stitch["7. Stitched audit trail<br/>Joins on call_id, adap_receipt_id, adap_receipt_hash.<br/>authority_gate, egress_gate omitted on authority BLOCK,<br/>final_outcome."]
 
-![One call: ADAP decides, Sluice enforces, both logs join on call_id, receipt_id, and receipt hash](docs/assets/call-flow.png)
+  agent --> gateway
+  gateway -. grants .-> pg
+  gateway -->|BLOCK| block2a
+  gateway -->|ALLOW| forward
+  forward --> sgate
+  sgate --> sscan
+  sscan -->|block| eblock
+  sscan -->|pass| epass
+  epass --> tool
+  block2a -. audit .-> stitch
+  eblock -. audit .-> stitch
+  epass -. audit .-> stitch
+```
+
 The v1 stack uses ADAP **0.2.0** (`runAuthorityPath` from `adap-core`, not the unreleased main line). `createGatewayServer` in that release does not listen, so `gateway/` is a small MCP front that signs a real receipt and forwards only on `ALLOW`. The contract is [docs/wire-contract-v1.md](docs/wire-contract-v1.md). Sluice verifies the receipt in-process when `adap.verify_signatures` is on. It does not call the network to do that.
 
 The 30-second demo below still uses the local play terminal, which is a mock. It does not verify a seal. The compose stack and `gateway/` are the 0.2.0 path.
